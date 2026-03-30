@@ -1,0 +1,240 @@
+##########################################################################
+# Azure AI Search — Agentic Retrieval (Knowledge Agents)
+# API version: 2025-08-01-preview
+#
+# Ten plik demonstruje pełny cykl pracy z Knowledge Agents w Azure AI Search:
+#   1. Przeglądanie knowledge sources i indeksów
+#   2. Tworzenie agenta z trybem extractiveData (zwraca surowe dane z indeksu)
+#   3. Wysyłanie zapytań grounding (z kontekstem systemowym)
+#   4. Przełączanie agenta na tryb answerSynthesis (generuje odpowiedzi LLM)
+#   5. Wysyłanie zapytań użytkownika
+#
+# Połączenie z Azure OpenAI / AI Foundry odbywa się przez Managed Identity
+# (brak kluczy API w payloadach — AI Search uwierzytelnia się swoim MI).
+#
+# Wymagania:
+#   - Azure AI Search z włączonym Managed Identity
+#   - Rola "Cognitive Services OpenAI User" nadana MI search service'u
+#     na zasobie AI Services / Foundry project
+#   - Knowledge source (np. ks-azureblob-820) już utworzony w search service
+##########################################################################
+
+# ── Zmienne konfiguracyjne ──────────────────────────────────────────────
+# Uzupełnij przed użyciem:
+
+# URL Azure AI Search service
+@search-url=https://<your-search-service>.search.windows.net
+
+# Klucz API do AI Search (admin lub query key)
+@api-key=<your-search-api-key>
+
+# Endpoint Azure AI Foundry project (używany przez agenta do wywoływania modeli LLM)
+# AI Search łączy się z tym endpointem przez Managed Identity — bez klucza API
+@aiservices-endpoint=https://<your-ai-foundry>.services.ai.azure.com/api/projects/<your-project>
+
+# Nazwa agenta do tworzenia/aktualizacji
+@agent-name=knowledgebase75
+
+# Nazwa indeksu powiązanego z knowledge source
+@index-name=ks-azureblob-820-index
+
+
+##########################################################################
+# SEKCJA 1: Odczyt konfiguracji — przeglądanie istniejących zasobów
+##########################################################################
+
+# Listuje wszystkie knowledge sources na search service (nazwa + typ).
+# Knowledge source to źródło danych (np. Azure Blob, SQL) skonfigurowane
+# do indeksowania i wyszukiwania przez agenta.
+GET {{search-url}}/knowledgeSources?api-version=2025-08-01-preview&$select=name,kind
+api-key: {{api-key}}
+Content-Type: application/json
+
+
+### Pobiera pełną definicję konkretnego knowledge source.
+# Zwraca konfigurację połączenia, embedding model, harmonogram ingestion itp.
+GET {{search-url}}/knowledgeSources/ks-azureblob-820?api-version=2025-08-01-preview
+api-key: {{api-key}}
+Content-Type: application/json
+
+### Listuje wszystkie indeksy wyszukiwania na search service.
+# Indeks zawiera zindeksowane dokumenty przeszukiwane przez agenta.
+GET {{search-url}}/indexes?api-version=2025-08-01-preview
+Content-Type: application/json
+api-key: {{api-key}}
+
+### Listuje wszystkich knowledge agents na search service.
+# Agent to obiekt łączący knowledge sources z modelem LLM do odpowiadania na pytania.
+GET {{search-url}}/agents?api-version=2025-08-01-preview
+Content-Type: application/json
+api-key: {{api-key}}
+
+
+##########################################################################
+# SEKCJA 2: Tworzenie agenta — tryb extractiveData
+##########################################################################
+
+### Tworzy (lub aktualizuje) knowledge agenta w trybie extractiveData.
+#
+# extractiveData — agent zwraca surowe fragmenty dokumentów z indeksu
+# (bez generowania odpowiedzi przez LLM). Przydatne do grounding.
+#
+# Kluczowe parametry:
+#   - knowledgeSources: lista źródeł wiedzy do przeszukiwania
+#   - models: konfiguracja modelu LLM (tu: gpt-4o przez Foundry, MI auth)
+#   - maxSubQueries: maks. liczba podzapytań generowanych przez agenta
+#   - includeReferences: zwraca referencje do oryginalnych dokumentów
+#   - includeActivity: pokazuje plan zapytań w odpowiedzi (debug)
+PUT {{search-url}}/agents/{{agent-name}}?api-version=2025-08-01-preview
+Content-Type: application/json
+api-key: {{api-key}}
+
+{
+    "name" : "{{agent-name}}",
+    "description": "This knowledge agent handles questions directed at one index",
+    "knowledgeSources": [
+        {
+            "name": "ks-azureblob-820",
+            "alwaysQuerySource": false,
+            "includeReferences": true,
+            "includeReferenceSourceData": true,
+            "maxSubQueries": 30,
+            "rerankerThreshold": null
+        }
+    ],
+    "models" : [ 
+        {
+            "kind": "azureOpenAI",
+            "azureOpenAIParameters": {
+                "resourceUri": "{{aiservices-endpoint}}",
+                "deploymentId": "gpt-4o",
+                "modelName": "gpt-4o"
+            }
+        }
+    ],
+    "outputConfiguration": {
+        "modality": "extractiveData",
+        "answerInstructions": "Provide a concise answer to the question.",
+        "attemptFastPath": false,
+        "includeActivity": true
+    },
+    "requestLimits": {
+        "maxOutputSize": 5000,
+        "maxRuntimeInSeconds": 60
+    }
+}
+
+
+##########################################################################
+# SEKCJA 3: Zapytanie grounding (z kontekstem systemowym)
+##########################################################################
+
+### Wysyła zapytanie do agenta z wiadomością systemową (assistant role).
+#
+# Wiadomość "assistant" pełni rolę system prompt — instruuje agenta
+# jak odpowiadać (np. którego indeksu użyć, co robić gdy brak danych).
+# Wiadomość "user" to właściwe pytanie użytkownika.
+#
+# knowledgeSourceParams pozwala filtrować/kierować zapytanie do
+# konkretnego knowledge source i typu (np. searchIndex).
+POST {{search-url}}/agents/{{agent-name}}/retrieve?api-version=2025-08-01-preview
+Content-Type: application/json
+api-key: {{api-key}}
+
+{
+  "messages" : [
+        { "role" : "assistant",
+                "content" : [
+                  { "type" : "text", "text" : "Use the surfaceblobks-index index to answer the question. If you can't find relevant content, say you don't know." }
+                ]
+        },
+        {
+            "role" : "user",
+            "content" : [
+                {
+                    "text" : "Jaki procesor ma Surface?",
+                    "type" : "text"
+                }
+            ]
+        }
+    ],
+  "knowledgeSourceParams": [
+    {
+      "filterAddOn": null,
+      "knowledgeSourceName": "surfaceblobks",
+      "kind": "searchIndex"
+    }
+  ]
+}
+
+
+##########################################################################
+# SEKCJA 4: Aktualizacja agenta — tryb answerSynthesis
+##########################################################################
+
+### Aktualizuje agenta na tryb answerSynthesis.
+#
+# answerSynthesis — agent generuje odpowiedź w języku naturalnym
+# (synteza przez LLM na podstawie wyszukanych dokumentów).
+# W porównaniu do extractiveData, odpowiedź jest przetworzona i sformatowana.
+#
+# answerInstructions steruje stylem odpowiedzi (tu: zwięzłe punkty).
+PUT {{search-url}}/agents/{{agent-name}}?api-version=2025-08-01-preview
+Content-Type: application/json
+api-key: {{api-key}}
+
+{
+  "name": "{{agent-name}}",
+  "knowledgeSources": [
+    {
+      "name": "surfaceblobks",
+      "alwaysQuerySource": false,
+      "includeReferences": true,
+      "includeReferenceSourceData": true,
+      "maxSubQueries": 30,
+      "rerankerThreshold": null
+    }
+  ],
+  "models": [
+    {
+      "kind": "azureOpenAI",
+      "azureOpenAIParameters": {
+        "resourceUri": "{{aiservices-endpoint}}",
+        "deploymentId": "gpt-4o",
+        "modelName": "gpt-4o"
+      }
+    }
+  ],
+  "outputConfiguration": {
+    "modality": "answerSynthesis",
+    "answerInstructions": "Use concise bulleted lists"
+  }
+}
+
+
+##########################################################################
+# SEKCJA 5: Zapytanie użytkownika (bez kontekstu systemowego)
+##########################################################################
+
+### Wysyła proste zapytanie użytkownika do agenta.
+#
+# Minimalna forma — tylko wiadomość "user" bez system prompt.
+# Agent sam decyduje jak przeszukać knowledge sources i sformułować odpowiedź
+# (w zależności od skonfigurowanego modality: extractiveData lub answerSynthesis).
+POST {{search-url}}/agents/{{agent-name}}/retrieve?api-version=2025-08-01-preview  HTTP/1.1
+Content-Type: application/json
+api-key: {{api-key}}
+        
+    {
+      "messages": [
+            {
+                "role": "user",
+                "content" : [
+                    {
+                        "text": "Jaki procesor ma Surface?",
+                        "type": "text"
+                    }
+                ]
+            }
+        ]
+    }
